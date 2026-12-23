@@ -378,9 +378,22 @@ class VtypeUserType(msgspec.Struct):
         This recursively flattens anonymous unions and structs so their fields
         can be accessed as if they were members of the parent.
         """
-        if self._flattened_fields is not None:
-            return self._flattened_fields
+        if self._flattened_fields is None:
+            self._flattened_fields = self._flatten_fields(vtype_accessor)
+        return self._flattened_fields
 
+    def refresh_flattened_fields(self, vtype_accessor: TypeAccessor) -> None:
+        """
+        Resolves the fields again if they were cached, after more types were loaded.
+        The table is changed in place, because existing instances hold a reference to it.
+        """
+        if self._flattened_fields is not None:
+            fields = self._flatten_fields(vtype_accessor)
+            self._flattened_fields.clear()
+            self._flattened_fields.update(fields)
+            self._aggregated_struct = None
+
+    def _flatten_fields(self, vtype_accessor: TypeAccessor) -> FlatFieldsDict:
         flattened: FlatFieldsDict = {}
 
         def _flatten(t_def: VtypeUserType, current_offset: int) -> None:
@@ -409,8 +422,7 @@ class VtypeUserType(msgspec.Struct):
                         _flatten(resolved_obj, current_offset + field.offset)
 
         _flatten(self, 0)
-        self._flattened_fields = flattened
-        return self._flattened_fields
+        return flattened
 
     def get_aggregated_struct(self, vtype_accessor: Any) -> Optional[StructLike]:
         """

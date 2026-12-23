@@ -1,4 +1,5 @@
 import fnmatch
+import itertools
 import json
 import lzma
 import os
@@ -91,6 +92,10 @@ class DFFI:
         """
         self._file_order: List[str] = []
         self.vtypejsons: Dict[str, VtypeJson] = {}
+        # Numbers the sources that have no path. Not id(): Python reuses it once the object is gone.
+        self._source_numbers = itertools.count()
+        # Keeps the loaded dicts alive, so that their ids stay unique.
+        self._loaded_dicts: Dict[int, Dict[str, Any]] = {}
         self._warned_missing_functions = False
         self.sym = _SymbolNamespace(self)
         self.s = self.sym  # Alias for convenience
@@ -122,6 +127,11 @@ class DFFI:
          # Clear the cache to ensure new types are recognized
         self._parse_ctype_string.cache_clear() # type: ignore[attr-defined]
         self._get_type.cache_clear() # type: ignore[attr-defined]
+        # Types that were already used may refer to types that only this ISF defines
+        for vtypejson in self.vtypejsons.values():
+            for user_type in vtypejson._isf.user_types.values():
+                if user_type is not None:
+                    user_type.refresh_flattened_fields(self)
 
     def load_isf(self, isf_input: Union[str, Dict[str, Any]]) -> None:
         """
@@ -131,10 +141,11 @@ class DFFI:
             isf_input: A string path to an ISF file (.json or .json.xz) or a loaded ISF dictionary.
         """
         if isinstance(isf_input, dict):
-            # Generate a unique pseudo-path for the dictionary entry
-            pseudo_path = f"<dict_{id(isf_input)}>"
-            if pseudo_path not in self.vtypejsons:
-                self._add_vtypejson(pseudo_path, VtypeJson(isf_input))
+            # Loading the same dict object again does nothing, like loading the same path again
+            if id(isf_input) not in self._loaded_dicts:
+                vtype_obj = VtypeJson(isf_input)
+                self._loaded_dicts[id(isf_input)] = isf_input
+                self._add_vtypejson(f"<dict_{next(self._source_numbers)}>", vtype_obj)
         elif isinstance(isf_input, str):
             if isf_input not in self.vtypejsons:
                 self._add_vtypejson(isf_input, VtypeJson(isf_input))
@@ -1191,7 +1202,7 @@ class DFFI:
             # 5) Load into this DFFI instance
             vtype_obj = VtypeJson(isf_dict)
 
-            pseudo_path = f"<cdef_{id(source)}>"
+            pseudo_path = f"<cdef_{next(self._source_numbers)}>"
             self._add_vtypejson(pseudo_path, vtype_obj)
 
 
@@ -1412,7 +1423,7 @@ class DFFI:
 
         # Load into this DFFI instance
         vtype_obj = VtypeJson(isf_dict)
-        pseudo_path = f"<elf_{id(elf_path)}_{os.path.basename(elf_path)}>"
+        pseudo_path = f"<elf_{next(self._source_numbers)}_{os.path.basename(elf_path)}>"
         self._add_vtypejson(pseudo_path, vtype_obj)
 
     def load_elf_bytes(
