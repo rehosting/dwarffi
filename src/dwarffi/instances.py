@@ -84,6 +84,20 @@ def _get_enum_struct(enum_def: VtypeEnum, vtype_accessor: TypeAccessor) -> Tuple
     raise ValueError(f"Cannot get compiled struct for enum '{enum_def.name}' (size={size})")
 
 
+def _enum_value(enum_def: VtypeEnum, value: Any) -> int:
+    """The integer to store for a value assigned to an enum field."""
+    if isinstance(value, EnumInstance):
+        return value._value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        found = enum_def.constants.get(value)
+        if found is None:
+            raise ValueError(f"Enum constant '{value}' not found.")
+        return found
+    raise TypeError("Expected int, str, or EnumInstance for enum assignment.")
+
+
 class BoundArrayView:
     """
     A high-performance view into an array field of a BoundTypeInstance.
@@ -541,6 +555,8 @@ class BoundTypeInstance:
             val = (int.from_bytes(raw, resolved_obj.byteorder) >> resolved_obj.shift) & resolved_obj.mask
             if val & resolved_obj.sign_bit:
                 val -= resolved_obj.mask + 1
+            if resolved_obj.enum is not None:
+                return EnumInstance(resolved_obj.enum, val)
             return bool(val) if resolved_obj.is_bool else val
 
         elif kind == "function":
@@ -605,23 +621,9 @@ class BoundTypeInstance:
                 raise KeyError(f"Enum definition for field '{field_name_for_error}' not found.")
             compiled_struct_obj, signed = _get_enum_struct(resolved_obj, self._instance_vtype_accessor)
 
-            int_val_to_write: int
-            if isinstance(value_to_write, EnumInstance):
-                int_val_to_write = value_to_write._value
-            elif isinstance(value_to_write, int):
-                int_val_to_write = value_to_write
-            elif isinstance(value_to_write, str):
-                found_val = resolved_obj.constants.get(value_to_write)
-                if found_val is None:
-                    raise ValueError(f"Enum constant '{value_to_write}' not found.")
-                int_val_to_write = found_val
-            else:
-                raise TypeError("Expected int, str, or EnumInstance for enum assignment.")
-
-            if isinstance(int_val_to_write, int):
-                int_val_to_write = _wrap_integer(
-                    int_val_to_write, compiled_struct_obj.size, signed
-                )
+            int_val_to_write = _wrap_integer(
+                _enum_value(resolved_obj, value_to_write), compiled_struct_obj.size, signed
+            )
             self._instance_pack_struct(compiled_struct_obj, absolute_field_offset, int_val_to_write)
 
         elif kind == "bitfield":
@@ -631,6 +633,8 @@ class BoundTypeInstance:
             end = start + resolved_obj.num_bytes
             if resolved_obj.is_bool:
                 value_to_write = bool(value_to_write)
+            elif resolved_obj.enum is not None:
+                value_to_write = _enum_value(resolved_obj.enum, value_to_write)
             bits = int.from_bytes(self._instance_buffer[start:end], resolved_obj.byteorder)
             bits &= ~(resolved_obj.mask << resolved_obj.shift)
             bits |= (value_to_write & resolved_obj.mask) << resolved_obj.shift

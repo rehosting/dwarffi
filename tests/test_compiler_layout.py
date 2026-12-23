@@ -131,6 +131,22 @@ def test_bool_bitfields(build):
     _check(build, "", field)
 
 
+def test_enum_bitfields(build):
+    prelude = """
+        enum plain { P0, P1, P2, P3 };
+        enum negative { N1 = -1, N0, N2 };
+        enum __attribute__((packed)) small { S0, S1, S2, S3 };
+    """
+
+    def field(rng):
+        kind = rng.choice(["plain", "negative", "small", "int"])
+        if kind == "int":
+            return _int_bitfield(rng)
+        return f"enum {kind}", ":3", rng.randint(-1, 1) if kind == "negative" else rng.randint(0, 3)
+
+    _check(build, prelude, field)
+
+
 def test_ip_header(build):
     ffi, _ = build(
         """

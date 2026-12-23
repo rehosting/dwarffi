@@ -1,5 +1,7 @@
 import struct
 
+import pytest
+
 from dwarffi import DFFI
 
 
@@ -317,3 +319,52 @@ def test_bool_bitfields_hold_true_or_false():
     assert bytes(inst) == b"\x07"
     inst.b = False
     assert bytes(inst) == b"\x05"
+
+
+def test_enum_bitfields_behave_like_enum_fields():
+    ffi = DFFI({
+        "metadata": {},
+        "base_types": {"unsigned int": {"size": 4, "signed": False, "kind": "int", "endian": "little"}},
+        "user_types": {
+            "dev": {
+                "kind": "struct", "size": 4,
+                "fields": {
+                    "state": {"offset": 0, "type": {"kind": "bitfield", "bit_length": 2, "bit_position": 1,
+                                                    "type": {"kind": "enum", "name": "state"}}},
+                },
+            }
+        },
+        "enums": {"state": {"size": 4, "base": "unsigned int", "constants": {"DOWN": 0, "UP": 2, "GONE": 3}}},
+        "symbols": {},
+    })
+
+    dev = ffi.from_buffer("struct dev", b"\x07\0\0\0")
+    assert dev.state == 3
+    assert dev.state.name == "GONE"
+    dev.state = "UP"
+    assert bytes(dev) == b"\x05\0\0\0"
+    assert "UP" in ffi.pretty_print(dev)
+    assert ffi.to_dict(dev)["state"] == 2
+    with pytest.raises(ValueError, match="NOPE"):
+        dev.state = "NOPE"
+
+
+def test_signed_bitfield_can_set_the_top_bit_of_its_byte():
+    ffi = DFFI({
+        "metadata": {},
+        "base_types": {"signed char": {"size": 1, "signed": True, "kind": "char", "endian": "little"}},
+        "user_types": {
+            "s": {
+                "kind": "struct", "size": 1,
+                "fields": {
+                    "x": {"offset": 0, "type": {"kind": "bitfield", "bit_length": 3, "bit_position": 5,
+                                                "type": {"kind": "base", "name": "signed char"}}},
+                },
+            }
+        },
+        "enums": {}, "symbols": {},
+    })
+    inst = ffi.new("struct s")
+    inst.x = -1
+    assert inst.x == -1
+    assert bytes(inst) == b"\xe0"

@@ -253,9 +253,10 @@ class BitfieldLayout:
     from the most significant bit, which is how DWARF numbers bits there (both
     DW_AT_bit_offset and DW_AT_data_bit_offset) and what dwarf2json writes.
     """
-    __slots__ = ("first_byte", "num_bytes", "shift", "mask", "sign_bit", "byteorder", "is_bool")
+    __slots__ = ("first_byte", "num_bytes", "shift", "mask", "sign_bit", "byteorder", "is_bool", "enum")
 
-    def __init__(self, bit_position: int, bit_length: int, signed: bool, byteorder: Endian, is_bool: bool = False):
+    def __init__(self, bit_position: int, bit_length: int, signed: bool, byteorder: Endian, is_bool: bool = False,
+                 enum: Optional["VtypeEnum"] = None):
         self.first_byte, bit = divmod(bit_position, 8)
         self.num_bytes = max(1, (bit + bit_length + 7) // 8)
         self.shift = bit if byteorder == "little" else 8 * self.num_bytes - bit - bit_length
@@ -263,11 +264,24 @@ class BitfieldLayout:
         self.sign_bit = (self.mask + 1) >> 1 if signed else 0
         self.byteorder = byteorder
         self.is_bool = is_bool
+        self.enum = enum
 
     @classmethod
     def from_type_info(cls, info: Dict[str, Any], accessor: TypeAccessor) -> Optional["BitfieldLayout"]:
         """Returns the layout, or None if the declared type is not known."""
-        base = accessor.get_base_type(info["type"].get("name", ""))
+        declared = accessor._resolve_type_info(info["type"])
+        name = declared.get("name", "")
+        if declared.get("kind") == "enum":
+            enum = accessor.get_enum(name)
+            if enum is None:
+                return None
+            # The base may be "void" if dwarf2json found no match; its byte order still counts.
+            base = accessor.get_base_type(enum.base or "") or accessor.get_base_type("pointer")
+            signed = any(value < 0 for value in enum.constants.values())
+            byteorder = cast(Endian, base.endian if base else "little")
+            return cls(info["bit_position"], info["bit_length"], signed, byteorder, enum=enum)
+
+        base = accessor.get_base_type(name)
         if base is None:
             return None
         # dwarf2json marks _Bool as signed, but a one-bit bool holds 0 or 1, not 0 or -1.
