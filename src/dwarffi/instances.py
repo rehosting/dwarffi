@@ -687,8 +687,9 @@ class BoundTypeInstance:
         Leverages O(1) flattened field lookups to support anonymous nested structs
         without recursive overhead.
         """
-        # Block recursion and handle python dunders gracefully
-        if name[0] == '_' and (name.startswith('_instance_') or name.startswith('__')):
+        # Block recursion and handle python dunders gracefully. A leading '__' alone is a normal
+        # C field name (task_struct.__state).
+        if name[0] == '_' and (name.startswith('_instance_') or (name.startswith('__') and name.endswith('__'))):
             raise AttributeError(f"'{self.__class__.__name__}' object has no attribute '{name}'")
 
         # Lazy Evaluation Core: Only resolve flat_fields on the FIRST actual field access
@@ -730,7 +731,7 @@ class BoundTypeInstance:
         
         Updates the underlying buffer and invalidates relevant caches.
         """
-        if name[0] == '_' and (name.startswith('_instance_') or name.startswith('__')):
+        if name[0] == '_' and (name.startswith('_instance_') or (name.startswith('__') and name.endswith('__'))):
             object.__setattr__(self, name, new_value)
             return
 
