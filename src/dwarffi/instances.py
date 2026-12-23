@@ -541,7 +541,7 @@ class BoundTypeInstance:
             val = (int.from_bytes(raw, resolved_obj.byteorder) >> resolved_obj.shift) & resolved_obj.mask
             if val & resolved_obj.sign_bit:
                 val -= resolved_obj.mask + 1
-            return val
+            return bool(val) if resolved_obj.is_bool else val
 
         elif kind == "function":
             return f"<FunctionType: {resolved_info.get('name', 'anon_func')}>"
@@ -629,6 +629,8 @@ class BoundTypeInstance:
                 raise ValueError(f"Type of bitfield '{field_name_for_error}' not found.")
             start = absolute_field_offset + resolved_obj.first_byte
             end = start + resolved_obj.num_bytes
+            if resolved_obj.is_bool:
+                value_to_write = bool(value_to_write)
             bits = int.from_bytes(self._instance_buffer[start:end], resolved_obj.byteorder)
             bits &= ~(resolved_obj.mask << resolved_obj.shift)
             bits |= (value_to_write & resolved_obj.mask) << resolved_obj.shift

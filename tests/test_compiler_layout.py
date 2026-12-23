@@ -124,6 +124,13 @@ def test_integer_bitfields(build):
     _check(build, "", _int_bitfield)
 
 
+def test_bool_bitfields(build):
+    def field(rng):
+        return ("_Bool", ":1", rng.random() < 0.5) if rng.random() < 0.7 else _int_bitfield(rng)
+
+    _check(build, "", field)
+
+
 def test_ip_header(build):
     ffi, _ = build(
         """

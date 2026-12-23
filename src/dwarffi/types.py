@@ -253,15 +253,16 @@ class BitfieldLayout:
     from the most significant bit, which is how DWARF numbers bits there (both
     DW_AT_bit_offset and DW_AT_data_bit_offset) and what dwarf2json writes.
     """
-    __slots__ = ("first_byte", "num_bytes", "shift", "mask", "sign_bit", "byteorder")
+    __slots__ = ("first_byte", "num_bytes", "shift", "mask", "sign_bit", "byteorder", "is_bool")
 
-    def __init__(self, bit_position: int, bit_length: int, signed: bool, byteorder: Endian):
+    def __init__(self, bit_position: int, bit_length: int, signed: bool, byteorder: Endian, is_bool: bool = False):
         self.first_byte, bit = divmod(bit_position, 8)
         self.num_bytes = max(1, (bit + bit_length + 7) // 8)
         self.shift = bit if byteorder == "little" else 8 * self.num_bytes - bit - bit_length
         self.mask = (1 << bit_length) - 1
         self.sign_bit = (self.mask + 1) >> 1 if signed else 0
         self.byteorder = byteorder
+        self.is_bool = is_bool
 
     @classmethod
     def from_type_info(cls, info: Dict[str, Any], accessor: TypeAccessor) -> Optional["BitfieldLayout"]:
@@ -269,7 +270,10 @@ class BitfieldLayout:
         base = accessor.get_base_type(info["type"].get("name", ""))
         if base is None:
             return None
-        return cls(info["bit_position"], info["bit_length"], base.signed, cast(Endian, base.endian))
+        # dwarf2json marks _Bool as signed, but a one-bit bool holds 0 or 1, not 0 or -1.
+        is_bool = base.kind == "bool"
+        signed = base.signed and not is_bool
+        return cls(info["bit_position"], info["bit_length"], signed, cast(Endian, base.endian), is_bool)
 
 
 class VtypeStructField(msgspec.Struct):

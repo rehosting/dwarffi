@@ -293,3 +293,27 @@ def test_bitfield_big_endian_storage_unit_packing():
 
     expected = (0xB << 12) | 0xA  # 0xB00A
     assert struct.unpack_from(">H", buf, 0)[0] == expected
+
+
+def test_bool_bitfields_hold_true_or_false():
+    base_types = {"_Bool": {"size": 1, "signed": True, "kind": "bool", "endian": "little"}}
+    fields = {
+        name: {"offset": 0, "type": {"kind": "bitfield", "bit_length": 1, "bit_position": pos,
+                                     "type": {"kind": "base", "name": "_Bool"}}}
+        for pos, name in enumerate("abc")
+    }
+    ffi = DFFI({
+        "metadata": {}, "base_types": base_types,
+        "user_types": {"flags": {"kind": "struct", "size": 1, "fields": fields}},
+        "enums": {}, "symbols": {},
+    })
+
+    inst = ffi.from_buffer("struct flags", b"\x02")
+    assert (inst.a, inst.b, inst.c) == (False, True, False)
+
+    inst.a = 2  # any non-zero value is true, as in C
+    inst.c = True
+    assert inst.a is True
+    assert bytes(inst) == b"\x07"
+    inst.b = False
+    assert bytes(inst) == b"\x05"
