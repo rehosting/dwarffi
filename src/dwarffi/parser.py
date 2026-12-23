@@ -213,16 +213,17 @@ class VtypeJson:
             if not enum_def:
                 return None
                 
-            # If the enum has an explicit base type defined in the ISF, use its size
+            # The enum's own size comes first: dwarf2json gives the base as "void", of size 0,
+            # when it finds no matching type, which includes every one-byte enum.
+            if enum_def.size:
+                return enum_def.size
+
+            # Otherwise use the size of its base type, if that is known
             if enum_def.base:
                 base_type_for_enum = self.get_base_type(enum_def.base)
                 if base_type_for_enum and base_type_for_enum.size is not None:
                     return base_type_for_enum.size
                     
-            # Fallback: Check if the enum itself defines a size directly
-            if getattr(enum_def, "size", None) is not None:
-                return enum_def.size
-                
             # Standard C fallback: Enums are usually the size of an int (4 bytes)
             return 4
         if kind == "array":
