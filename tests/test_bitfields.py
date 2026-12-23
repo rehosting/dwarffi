@@ -261,8 +261,8 @@ def test_bitfield_truncates_and_masks_negative_values():
 
 
 def test_bitfield_big_endian_storage_unit_packing():
-    # This documents current behavior: bit positions are interpreted on the integer value
-    # obtained from the compiled base type, which is endian-aware. :contentReference[oaicite:6]{index=6}
+    # On big-endian targets bit_position counts from the most significant bit of the byte at
+    # the field's offset, as in DWARF and in the output of dwarf2json.
     base_types = {
         "u16": {"size": 2, "signed": False, "kind": "int", "endian": "big"},
         "void": {"size": 0, "signed": False, "kind": "void", "endian": "big"},
@@ -275,9 +275,9 @@ def test_bitfield_big_endian_storage_unit_packing():
             "bf16_be": {
                 "kind": "struct", "size": 2,
                 "fields": {
-                    "low":  {"offset": 0, "type": {"kind": "bitfield", "bit_length": 4, "bit_position": 0,
+                    "high": {"offset": 0, "type": {"kind": "bitfield", "bit_length": 4, "bit_position": 0,
                                                   "type": {"kind": "base", "name": "u16"}}},
-                    "high": {"offset": 0, "type": {"kind": "bitfield", "bit_length": 4, "bit_position": 12,
+                    "low":  {"offset": 0, "type": {"kind": "bitfield", "bit_length": 4, "bit_position": 12,
                                                   "type": {"kind": "base", "name": "u16"}}},
                 },
             }

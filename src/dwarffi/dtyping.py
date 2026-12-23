@@ -1,7 +1,7 @@
 from typing import TYPE_CHECKING, Any, Dict, Optional, Protocol, Tuple, Union, runtime_checkable
 
 from .backend import LiveMemoryProxy
-from .types import VtypeBaseType, VtypeEnum, VtypeStructField, VtypeUserType
+from .types import BitfieldLayout, VtypeBaseType, VtypeEnum, VtypeStructField, VtypeUserType
 
 if TYPE_CHECKING:
     from .instances import BoundArrayView, BoundTypeInstance, Ptr
@@ -38,5 +38,5 @@ class TypeAccessor(Protocol):
     def from_address(self, ctype: Any, address: int) -> Any: ...
     def sizeof(self, ctype: Any) -> int: ...
 
-FlatFieldTuple = Tuple[VtypeStructField, int, TypeInfoDict, Optional[Vtype]]
+FlatFieldTuple = Tuple[VtypeStructField, int, TypeInfoDict, Optional[Union[Vtype, BitfieldLayout]]]
 FlatFieldsDict = Dict[str, FlatFieldTuple]

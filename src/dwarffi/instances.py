@@ -4,7 +4,14 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union, 
 
 from .backend import LiveMemoryProxy
 from .dtyping import FlatFieldsDict, MemoryBuffer, StructLike, TypeAccessor, TypeInfoDict, Vtype
-from .types import VtypeBaseType, VtypeEnum, VtypeFunction, VtypeParameter, VtypeUserType
+from .types import (
+    BitfieldLayout,
+    VtypeBaseType,
+    VtypeEnum,
+    VtypeFunction,
+    VtypeParameter,
+    VtypeUserType,
+)
 
 
 def _wrap_integer(value: int, size_bytes: int, signed: bool) -> int:
@@ -475,7 +482,7 @@ class BoundTypeInstance:
     def _read_data(
         self,
         resolved_info: TypeInfoDict,
-        resolved_obj: Optional[Vtype],
+        resolved_obj: Optional[Union[Vtype, BitfieldLayout]],
         field_offset_in_struct: int,
         field_name_for_error: str,
     ) -> Any:
@@ -527,33 +534,13 @@ class BoundTypeInstance:
             return EnumInstance(resolved_obj, int_val)
 
         elif kind == "bitfield":
-            bit_length = resolved_info["bit_length"]
-            bit_position = resolved_info["bit_position"]
-            underlying_base_name = resolved_info["type"]["name"]
-            underlying_base_def = self._instance_vtype_accessor.get_base_type(underlying_base_name)
-            
-            if not isinstance(underlying_base_def, VtypeBaseType) or underlying_base_def.size is None:
-                raise ValueError("Base type not found or missing size.")
-                
-            compiled_struct_obj = underlying_base_def.get_compiled_struct()
-            if compiled_struct_obj is None:
-                raise ValueError("Could not get compiled struct")
-                
-            # Prevent buffer overrun when structs are extremely packed
-            size = underlying_base_def.size
-            buf_slice = bytearray(self._instance_buffer[absolute_field_offset : absolute_field_offset + size])
-            if len(buf_slice) < size:
-                buf_slice.extend(b'\x00' * (size - len(buf_slice)))
-            
-            storage_unit_val = compiled_struct_obj.unpack_from(buf_slice, 0)[0]
-            
-            mask = (1 << bit_length) - 1
-            val = (storage_unit_val >> bit_position) & mask
-            
-            # Sign extension for standard C-integer behavior
-            if underlying_base_def.signed and (val & (1 << (bit_length - 1))):
-                val -= (1 << bit_length)
-                
+            if not isinstance(resolved_obj, BitfieldLayout):
+                raise ValueError(f"Type of bitfield '{field_name_for_error}' not found.")
+            start = absolute_field_offset + resolved_obj.first_byte
+            raw = self._instance_buffer[start : start + resolved_obj.num_bytes]
+            val = (int.from_bytes(raw, resolved_obj.byteorder) >> resolved_obj.shift) & resolved_obj.mask
+            if val & resolved_obj.sign_bit:
+                val -= resolved_obj.mask + 1
             return val
 
         elif kind == "function":
@@ -568,7 +555,7 @@ class BoundTypeInstance:
     def _write_data(
         self,
         resolved_info: TypeInfoDict,
-        resolved_obj: Optional[Vtype],
+        resolved_obj: Optional[Union[Vtype, BitfieldLayout]],
         field_offset_in_struct: int,
         value_to_write: Any,
         field_name_for_error: str,
@@ -638,35 +625,16 @@ class BoundTypeInstance:
             self._instance_pack_struct(compiled_struct_obj, absolute_field_offset, int_val_to_write)
 
         elif kind == "bitfield":
-            bit_length = resolved_info["bit_length"]
-            bit_position = resolved_info["bit_position"]
-            underlying_base_name = resolved_info["type"]["name"]
-            underlying_base_def = self._instance_vtype_accessor.get_base_type(underlying_base_name)
-            if not isinstance(underlying_base_def, VtypeBaseType) or underlying_base_def.size is None:
-                raise ValueError("Base type not found")
-                
-            compiled_struct_obj = underlying_base_def.get_compiled_struct()
-            if compiled_struct_obj is None:
-                raise ValueError("Could not get compiled struct")
-            
-            # Prevent buffer overrun when structs are extremely packed
-            size = underlying_base_def.size
-            buf_slice = bytearray(self._instance_buffer[absolute_field_offset : absolute_field_offset + size])
-            pad_len = size - len(buf_slice)
-            if pad_len > 0:
-                buf_slice.extend(b'\x00' * pad_len)
-            
-            current_storage_val = compiled_struct_obj.unpack_from(buf_slice, 0)[0]
-            mask = (1 << bit_length) - 1
-            value_to_set = value_to_write & mask
-            new_storage_val = (current_storage_val & ~(mask << bit_position)) | (
-                value_to_set << bit_position
+            if not isinstance(resolved_obj, BitfieldLayout):
+                raise ValueError(f"Type of bitfield '{field_name_for_error}' not found.")
+            start = absolute_field_offset + resolved_obj.first_byte
+            end = start + resolved_obj.num_bytes
+            bits = int.from_bytes(self._instance_buffer[start:end], resolved_obj.byteorder)
+            bits &= ~(resolved_obj.mask << resolved_obj.shift)
+            bits |= (value_to_write & resolved_obj.mask) << resolved_obj.shift
+            cast(Any, self._instance_buffer)[start:end] = bits.to_bytes(
+                resolved_obj.num_bytes, resolved_obj.byteorder
             )
-            compiled_struct_obj.pack_into(buf_slice, 0, new_storage_val)
-            
-            # Write back up to valid buffer size limit
-            valid_len = size - pad_len
-            cast(Any, self._instance_buffer)[absolute_field_offset : absolute_field_offset + valid_len] = bytes(buf_slice[:valid_len])
 
         elif kind in ("struct", "union"):
             # Allow direct assignment if the incoming value is a BoundTypeInstance

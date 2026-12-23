@@ -241,6 +241,37 @@ class VtypeBaseType(msgspec.Struct):
         return VtypeDerived({"kind": "array", "count": count, "subtype": {"kind": "base", "name": self.name}}, getattr(self, "_dffi", None))
 
 
+class BitfieldLayout:
+    """
+    Where the bits of a bitfield are, worked out once per field.
+
+    The field is loaded as an unsigned integer from only the bytes that hold its bits, so
+    it does not matter how it lies relative to the storage units of its declared type.
+
+    ``bit_position`` counts from the byte at the field's offset. On a little-endian target
+    it counts from the least significant bit of that byte. On a big-endian target it counts
+    from the most significant bit, which is how DWARF numbers bits there (both
+    DW_AT_bit_offset and DW_AT_data_bit_offset) and what dwarf2json writes.
+    """
+    __slots__ = ("first_byte", "num_bytes", "shift", "mask", "sign_bit", "byteorder")
+
+    def __init__(self, bit_position: int, bit_length: int, signed: bool, byteorder: Endian):
+        self.first_byte, bit = divmod(bit_position, 8)
+        self.num_bytes = max(1, (bit + bit_length + 7) // 8)
+        self.shift = bit if byteorder == "little" else 8 * self.num_bytes - bit - bit_length
+        self.mask = (1 << bit_length) - 1
+        self.sign_bit = (self.mask + 1) >> 1 if signed else 0
+        self.byteorder = byteorder
+
+    @classmethod
+    def from_type_info(cls, info: Dict[str, Any], accessor: TypeAccessor) -> Optional["BitfieldLayout"]:
+        """Returns the layout, or None if the declared type is not known."""
+        base = accessor.get_base_type(info["type"].get("name", ""))
+        if base is None:
+            return None
+        return cls(info["bit_position"], info["bit_length"], base.signed, cast(Endian, base.endian))
+
+
 class VtypeStructField(msgspec.Struct):
     """Represents a single field within a user-defined struct or union."""
     type_info: Dict[str, Any] = msgspec.field(name="type", default_factory=dict)
@@ -342,13 +373,15 @@ class VtypeUserType(msgspec.Struct):
                 t_name = resolved_info.get("name")
                 
                 # Explicity type this to prevent None union drift
-                resolved_obj: Optional[Union[VtypeBaseType, VtypeEnum, VtypeUserType]] = None
+                resolved_obj: Optional[Union[VtypeBaseType, VtypeEnum, VtypeUserType, BitfieldLayout]] = None
                 if kind == "base" and t_name:
                     resolved_obj = vtype_accessor.get_base_type(t_name)
                 elif kind == "enum" and t_name:
                     resolved_obj = vtype_accessor.get_enum(t_name)
                 elif kind in ("struct", "union") and t_name:
                     resolved_obj = vtype_accessor.get_user_type(t_name)
+                elif kind == "bitfield":
+                    resolved_obj = BitfieldLayout.from_type_info(resolved_info, vtype_accessor)
 
                 if not field.anonymous:
                     flattened[name] = (field, current_offset + field.offset, resolved_info, resolved_obj)
