@@ -1108,12 +1108,14 @@ class Ptr:
     def __add__(self, offset: int) -> "Ptr":
         if not isinstance(offset, int): 
             return NotImplemented
-        return Ptr(self.address + (offset * self._get_stride()), self._subtype_info, self._vtype_accessor)
+        address = (self.address + (offset * self._get_stride())) & self._vtype_accessor.pointer_mask
+        return Ptr(address, self._subtype_info, self._vtype_accessor)
 
     def __sub__(self, other: Union[int, "Ptr"]) -> Union["Ptr", int]:
         stride = self._get_stride()
         if isinstance(other, int): 
-            return Ptr(self.address - (other * stride), self._subtype_info, self._vtype_accessor)
+            address = (self.address - (other * stride)) & self._vtype_accessor.pointer_mask
+            return Ptr(address, self._subtype_info, self._vtype_accessor)
         if isinstance(other, Ptr): 
             return (self.address - other.address) // stride
         return NotImplemented

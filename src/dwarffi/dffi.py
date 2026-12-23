@@ -94,6 +94,8 @@ class DFFI:
         self.vtypejsons: Dict[str, VtypeJson] = {}
         # Numbers the sources that have no path. Not id(): Python reuses it once the object is gone.
         self._source_numbers = itertools.count()
+        # Wraps an address to the target's pointer size; -1 keeps it as it is while that is unknown
+        self.pointer_mask = -1
         # Keeps the loaded dicts alive, so that their ids stay unique.
         self._loaded_dicts: Dict[int, Dict[str, Any]] = {}
         self._warned_missing_functions = False
@@ -124,6 +126,9 @@ class DFFI:
         """Internal helper to add a VtypeJson instance to the engine."""
         self._file_order.append(source)
         self.vtypejsons[source] = vtype_obj
+        pointer = self.get_base_type("pointer")
+        if pointer is not None and pointer.size:
+            self.pointer_mask = (1 << (pointer.size * 8)) - 1
          # Clear the cache to ensure new types are recognized
         self._parse_ctype_string.cache_clear() # type: ignore[attr-defined]
         self._get_type.cache_clear() # type: ignore[attr-defined]
@@ -490,12 +495,15 @@ class DFFI:
                 break
 
         # 2. Dynamic Array parsing
-        m = re.match(r"^(.*?)\[(\d*)\]$", ctype)
+        m = re.match(r"^(.*?)((?:\[\d*\]\s*)+)$", ctype)
         if m:
-            base = m.group(1).strip()
-            count = int(m.group(2)) if m.group(2) else 0
-            subtype_info = self._make_subtype_info(base)
-            return VtypeDerived({"kind": "array", "count": count, "subtype": subtype_info}, self)
+            info = self._make_subtype_info(m.group(1).strip())
+            if "kind" not in info:
+                return None  # An array of an unknown type is as unknown as the type
+            # The leftmost dimension is the outermost array, so build from the right
+            for count in reversed(re.findall(r"\[(\d*)\]", m.group(2))):
+                info = {"kind": "array", "count": int(count or 0), "subtype": info}
+            return VtypeDerived(info, self)
 
         # Pointer parsing
         if ctype.endswith("*"):
@@ -814,7 +822,7 @@ class DFFI:
         # Casting an integer to a pointer
         if isinstance(value, int):
             if is_target_pointer and t_dict is not None:
-                return Ptr(value, t_dict.get("subtype"), self)
+                return Ptr(value & self.pointer_mask, t_dict.get("subtype"), self)
 
             t_obj: Optional[Vtype] = t if not isinstance(t, dict) else self.get_type(t.get("name", ""))
             if not isinstance(t_obj, VTYPE_CLASSES):
@@ -1004,6 +1012,8 @@ class DFFI:
         
         Matches CFFI behavior:
         - For enums: returns the name of the enumerator as bytes.
+        - For arrays: stops at the end of the array if there is no null, unless maxlen is given.
+          A flexible array (of length 0) is read up to the null.
         - For others: reads a null-terminated C-string from the underlying buffer.
         """
         if isinstance(cdata, Ptr):
@@ -1022,6 +1032,8 @@ class DFFI:
         if isinstance(cdata, BoundArrayView):
             buf = cdata._parent_instance._instance_buffer
             offset = cdata._parent_instance._instance_offset + cdata._array_start_offset_in_parent
+            if maxlen <= 0:
+                maxlen = cdata._array_count * cdata._element_size
         else:
             buf = cdata._instance_buffer
             offset = cdata._instance_offset

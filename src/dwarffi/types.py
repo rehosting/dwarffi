@@ -441,7 +441,8 @@ class VtypeUserType(msgspec.Struct):
         # Sort fields by absolute offset to read sequentially
         sorted_fields = sorted(fields_flat.values(), key=lambda x: x[1])
         
-        fmt_string = "<" # Assume little endian for the block initially
+        fmt_string = ""
+        byteorder = ""
         current_offset = 0
         
         # Unpack all 4 elements from the new cache tuple
@@ -466,12 +467,17 @@ class VtypeUserType(msgspec.Struct):
             # If base_struct is None, or it's a _FallbackIntStruct lacking a formatting char
             if not base_struct or not getattr(base_struct, "format", ""):
                 return None
+
+            # One struct.Struct has one byte order
+            if byteorder and base_struct.format[0] != byteorder:
+                return None
+            byteorder = base_struct.format[0]
                 
             fmt_string += base_struct.format[-1]
             current_offset += resolved_obj.size
 
         try:
-            self._aggregated_struct = cast(StructLike, struct.Struct(fmt_string))
+            self._aggregated_struct = cast(StructLike, struct.Struct((byteorder or "<") + fmt_string))
         except struct.error:
             self._aggregated_struct = None
             
