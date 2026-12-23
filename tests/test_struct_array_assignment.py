@@ -69,6 +69,32 @@ def test_struct_char_array_assignment():
     with pytest.raises(TypeError, match="Cannot assign int to array field 'name'"):
         inst.name = 12345
 
+@pytest.mark.parametrize("make", [bytes, bytearray, memoryview])
+def test_bytes_fill_the_whole_array(make):
+    """Only str values reserve room for a NUL; the last of the bytes is data."""
+    ffi = DFFI({
+        "metadata": {}, "enums": {}, "symbols": {},
+        "base_types": {"u8": {"kind": "char", "size": 1, "signed": False, "endian": "little"}},
+        "user_types": {
+            "s": {
+                "kind": "struct", "size": 7,
+                "fields": {
+                    "mac": {"offset": 0, "type": {"kind": "array", "count": 6, "subtype": {"kind": "base", "name": "u8"}}},
+                    "next": {"offset": 6, "type": {"kind": "base", "name": "u8"}},
+                },
+            }
+        },
+    })  # fmt: skip
+    mac = b"\x01\x02\x03\x04\x05\x06"
+    inst = ffi.new("struct s", {"mac": make(mac), "next": 9})
+    assert bytes(inst) == mac + b"\x09"
+
+    inst.mac = make(b"\xff" * 8)  # too long: cut to the array, the next field is untouched
+    assert bytes(inst) == b"\xff" * 6 + b"\x09"
+    inst.mac = make(b"\x01")  # too short: the rest is zeroed
+    assert bytes(inst) == b"\x01\0\0\0\0\0\x09"
+
+
 def test_struct_zero_length_array_assignment():
     """Verifies that assignment to a zero-length array returns early without error."""
     isf = {

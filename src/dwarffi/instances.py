@@ -769,11 +769,15 @@ class BoundTypeInstance:
                             f"Direct assignment to non-byte array field '{name}' is not supported."
                         )
                         
-                    data = new_value.encode("utf-8") if isinstance(new_value, str) else bytes(new_value)
-                    
+                    # Text always ends in a NUL, even if that cuts it short. Bytes are stored as
+                    # given: in a MAC address or a hash the last byte is data like any other.
+                    if isinstance(new_value, str):
+                        payload = new_value.encode("utf-8")[: count - 1]
+                    else:
+                        payload = bytes(new_value)[:count]
+
                     start = self._instance_offset + field_offset
                     end = start + count
-                    payload = data[: max(0, count - 1)]
                     full_data = payload.ljust(count, b"\x00")
                     cast(Any, self._instance_buffer)[start : end] = full_data
 
