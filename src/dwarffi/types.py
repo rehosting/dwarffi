@@ -241,6 +241,55 @@ class VtypeBaseType(msgspec.Struct):
         return VtypeDerived({"kind": "array", "count": count, "subtype": {"kind": "base", "name": self.name}}, getattr(self, "_dffi", None))
 
 
+class BitfieldLayout:
+    """
+    Where the bits of a bitfield are, worked out once per field.
+
+    The field is loaded as an unsigned integer from only the bytes that hold its bits, so
+    it does not matter how it lies relative to the storage units of its declared type.
+
+    ``bit_position`` counts from the byte at the field's offset. On a little-endian target
+    it counts from the least significant bit of that byte. On a big-endian target it counts
+    from the most significant bit, which is how DWARF numbers bits there (both
+    DW_AT_bit_offset and DW_AT_data_bit_offset) and what dwarf2json writes.
+    """
+    __slots__ = ("first_byte", "num_bytes", "shift", "mask", "sign_bit", "byteorder", "is_bool", "enum")
+
+    def __init__(self, bit_position: int, bit_length: int, signed: bool, byteorder: Endian, is_bool: bool = False,
+                 enum: Optional["VtypeEnum"] = None):
+        self.first_byte, bit = divmod(bit_position, 8)
+        self.num_bytes = max(1, (bit + bit_length + 7) // 8)
+        self.shift = bit if byteorder == "little" else 8 * self.num_bytes - bit - bit_length
+        self.mask = (1 << bit_length) - 1
+        self.sign_bit = (self.mask + 1) >> 1 if signed else 0
+        self.byteorder = byteorder
+        self.is_bool = is_bool
+        self.enum = enum
+
+    @classmethod
+    def from_type_info(cls, info: Dict[str, Any], accessor: TypeAccessor) -> Optional["BitfieldLayout"]:
+        """Returns the layout, or None if the declared type is not known."""
+        declared = accessor._resolve_type_info(info["type"])
+        name = declared.get("name", "")
+        if declared.get("kind") == "enum":
+            enum = accessor.get_enum(name)
+            if enum is None:
+                return None
+            # The base may be "void" if dwarf2json found no match; its byte order still counts.
+            base = accessor.get_base_type(enum.base or "") or accessor.get_base_type("pointer")
+            signed = any(value < 0 for value in enum.constants.values())
+            byteorder = cast(Endian, base.endian if base else "little")
+            return cls(info["bit_position"], info["bit_length"], signed, byteorder, enum=enum)
+
+        base = accessor.get_base_type(name)
+        if base is None:
+            return None
+        # dwarf2json marks _Bool as signed, but a one-bit bool holds 0 or 1, not 0 or -1.
+        is_bool = base.kind == "bool"
+        signed = base.signed and not is_bool
+        return cls(info["bit_position"], info["bit_length"], signed, cast(Endian, base.endian), is_bool)
+
+
 class VtypeStructField(msgspec.Struct):
     """Represents a single field within a user-defined struct or union."""
     type_info: Dict[str, Any] = msgspec.field(name="type", default_factory=dict)
@@ -329,9 +378,22 @@ class VtypeUserType(msgspec.Struct):
         This recursively flattens anonymous unions and structs so their fields
         can be accessed as if they were members of the parent.
         """
-        if self._flattened_fields is not None:
-            return self._flattened_fields
+        if self._flattened_fields is None:
+            self._flattened_fields = self._flatten_fields(vtype_accessor)
+        return self._flattened_fields
 
+    def refresh_flattened_fields(self, vtype_accessor: TypeAccessor) -> None:
+        """
+        Resolves the fields again if they were cached, after more types were loaded.
+        The table is changed in place, because existing instances hold a reference to it.
+        """
+        if self._flattened_fields is not None:
+            fields = self._flatten_fields(vtype_accessor)
+            self._flattened_fields.clear()
+            self._flattened_fields.update(fields)
+            self._aggregated_struct = None
+
+    def _flatten_fields(self, vtype_accessor: TypeAccessor) -> FlatFieldsDict:
         flattened: FlatFieldsDict = {}
 
         def _flatten(t_def: VtypeUserType, current_offset: int) -> None:
@@ -342,13 +404,15 @@ class VtypeUserType(msgspec.Struct):
                 t_name = resolved_info.get("name")
                 
                 # Explicity type this to prevent None union drift
-                resolved_obj: Optional[Union[VtypeBaseType, VtypeEnum, VtypeUserType]] = None
+                resolved_obj: Optional[Union[VtypeBaseType, VtypeEnum, VtypeUserType, BitfieldLayout]] = None
                 if kind == "base" and t_name:
                     resolved_obj = vtype_accessor.get_base_type(t_name)
                 elif kind == "enum" and t_name:
                     resolved_obj = vtype_accessor.get_enum(t_name)
                 elif kind in ("struct", "union") and t_name:
                     resolved_obj = vtype_accessor.get_user_type(t_name)
+                elif kind == "bitfield":
+                    resolved_obj = BitfieldLayout.from_type_info(resolved_info, vtype_accessor)
 
                 if not field.anonymous:
                     flattened[name] = (field, current_offset + field.offset, resolved_info, resolved_obj)
@@ -358,8 +422,7 @@ class VtypeUserType(msgspec.Struct):
                         _flatten(resolved_obj, current_offset + field.offset)
 
         _flatten(self, 0)
-        self._flattened_fields = flattened
-        return self._flattened_fields
+        return flattened
 
     def get_aggregated_struct(self, vtype_accessor: Any) -> Optional[StructLike]:
         """
@@ -378,7 +441,8 @@ class VtypeUserType(msgspec.Struct):
         # Sort fields by absolute offset to read sequentially
         sorted_fields = sorted(fields_flat.values(), key=lambda x: x[1])
         
-        fmt_string = "<" # Assume little endian for the block initially
+        fmt_string = ""
+        byteorder = ""
         current_offset = 0
         
         # Unpack all 4 elements from the new cache tuple
@@ -403,12 +467,17 @@ class VtypeUserType(msgspec.Struct):
             # If base_struct is None, or it's a _FallbackIntStruct lacking a formatting char
             if not base_struct or not getattr(base_struct, "format", ""):
                 return None
+
+            # One struct.Struct has one byte order
+            if byteorder and base_struct.format[0] != byteorder:
+                return None
+            byteorder = base_struct.format[0]
                 
             fmt_string += base_struct.format[-1]
             current_offset += resolved_obj.size
 
         try:
-            self._aggregated_struct = cast(StructLike, struct.Struct(fmt_string))
+            self._aggregated_struct = cast(StructLike, struct.Struct((byteorder or "<") + fmt_string))
         except struct.error:
             self._aggregated_struct = None
             

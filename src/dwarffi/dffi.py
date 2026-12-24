@@ -1,4 +1,5 @@
 import fnmatch
+import itertools
 import json
 import lzma
 import os
@@ -91,6 +92,12 @@ class DFFI:
         """
         self._file_order: List[str] = []
         self.vtypejsons: Dict[str, VtypeJson] = {}
+        # Numbers the sources that have no path. Not id(): Python reuses it once the object is gone.
+        self._source_numbers = itertools.count()
+        # Wraps an address to the target's pointer size; -1 keeps it as it is while that is unknown
+        self.pointer_mask = -1
+        # Keeps the loaded dicts alive, so that their ids stay unique.
+        self._loaded_dicts: Dict[int, Dict[str, Any]] = {}
         self._warned_missing_functions = False
         self.sym = _SymbolNamespace(self)
         self.s = self.sym  # Alias for convenience
@@ -119,9 +126,17 @@ class DFFI:
         """Internal helper to add a VtypeJson instance to the engine."""
         self._file_order.append(source)
         self.vtypejsons[source] = vtype_obj
+        pointer = self.get_base_type("pointer")
+        if pointer is not None and pointer.size:
+            self.pointer_mask = (1 << (pointer.size * 8)) - 1
          # Clear the cache to ensure new types are recognized
         self._parse_ctype_string.cache_clear() # type: ignore[attr-defined]
         self._get_type.cache_clear() # type: ignore[attr-defined]
+        # Types that were already used may refer to types that only this ISF defines
+        for vtypejson in self.vtypejsons.values():
+            for user_type in vtypejson._isf.user_types.values():
+                if user_type is not None:
+                    user_type.refresh_flattened_fields(self)
 
     def load_isf(self, isf_input: Union[str, Dict[str, Any]]) -> None:
         """
@@ -131,10 +146,11 @@ class DFFI:
             isf_input: A string path to an ISF file (.json or .json.xz) or a loaded ISF dictionary.
         """
         if isinstance(isf_input, dict):
-            # Generate a unique pseudo-path for the dictionary entry
-            pseudo_path = f"<dict_{id(isf_input)}>"
-            if pseudo_path not in self.vtypejsons:
-                self._add_vtypejson(pseudo_path, VtypeJson(isf_input))
+            # Loading the same dict object again does nothing, like loading the same path again
+            if id(isf_input) not in self._loaded_dicts:
+                vtype_obj = VtypeJson(isf_input)
+                self._loaded_dicts[id(isf_input)] = isf_input
+                self._add_vtypejson(f"<dict_{next(self._source_numbers)}>", vtype_obj)
         elif isinstance(isf_input, str):
             if isf_input not in self.vtypejsons:
                 self._add_vtypejson(isf_input, VtypeJson(isf_input))
@@ -417,6 +433,30 @@ class DFFI:
             type_name, type_def, processed_buffer, self, instance_offset_in_buffer, base_address
         )
 
+    def _bind_array(
+        self,
+        array_info: Dict[str, Any],
+        size: int,
+        buffer: Union[bytes, bytearray, memoryview, LiveMemoryProxy],
+        offset: int = 0,
+        base_address: Optional[int] = None,
+    ) -> BoundArrayView:
+        """
+        Internal factory: Binds an array that is not a struct field to a buffer.
+
+        BoundArrayView needs a parent struct, so wrap the array in a private one. The
+        struct is passed around as an object and never registered by name: a name would
+        outlive the array, and could be found again by a later array of another type.
+        """
+        holder = VtypeUserType(
+            kind="struct",
+            size=size,
+            fields={"arr": VtypeStructField(type_info=array_info, offset=0, name="arr")},
+            name="<array>",
+        )
+        instance = self._create_instance(holder, buffer, offset, base_address)
+        return cast(BoundArrayView, instance.arr)
+
     def shift_symbol_addresses(self, delta: int, path: Optional[str] = None) -> None:
         """
         Shifts the memory addresses of all symbols by a specific delta (useful for ASLR or module loading).
@@ -455,12 +495,15 @@ class DFFI:
                 break
 
         # 2. Dynamic Array parsing
-        m = re.match(r"^(.*?)\[(\d*)\]$", ctype)
+        m = re.match(r"^(.*?)((?:\[\d*\]\s*)+)$", ctype)
         if m:
-            base = m.group(1).strip()
-            count = int(m.group(2)) if m.group(2) else 0
-            subtype_info = self._make_subtype_info(base)
-            return VtypeDerived({"kind": "array", "count": count, "subtype": subtype_info}, self)
+            info = self._make_subtype_info(m.group(1).strip())
+            if "kind" not in info:
+                return None  # An array of an unknown type is as unknown as the type
+            # The leftmost dimension is the outermost array, so build from the right
+            for count in reversed(re.findall(r"\[(\d*)\]", m.group(2))):
+                info = {"kind": "array", "count": int(count or 0), "subtype": info}
+            return VtypeDerived(info, self)
 
         # Pointer parsing
         if ctype.endswith("*"):
@@ -561,7 +604,7 @@ class DFFI:
         """
         return cdata._instance_offset
 
-    def offsetof(self, ctype: str, *fields_or_indexes: str) -> int:
+    def offsetof(self, ctype: Union[str, Vtype], *fields_or_indexes: str) -> int:
         """
         Calculates the byte offset of a specific field (or nested path) within a struct/union.
 
@@ -625,7 +668,7 @@ class DFFI:
 
         if fields_or_indexes:
             # 1. Calculate the absolute buffer offset using recursive offsetof
-            base_addr += self.offsetof(cdata._instance_type_name, *fields_or_indexes)
+            base_addr += self.offsetof(cdata._instance_type_def, *fields_or_indexes)
             
             # 2. Resolve the final type info using the O(1) flattened fields
             current_type: Union[TypeInfoDict, Vtype] = cdata._instance_type_def
@@ -719,19 +762,7 @@ class DFFI:
             size = self.sizeof(t_dict)
             buf = bytearray(size)
 
-            # Create a dummy struct to hold the array so BoundArrayView works flawlessly
-            # without modifying the core instances engine.
-            dummy_name = f"__dummy_{id(buf)}"
-            primary_isf_path = self._file_order[0]
-            self.vtypejsons[primary_isf_path]._isf.user_types[dummy_name] = VtypeUserType(
-                kind="struct",
-                size=size,
-                fields={"arr": VtypeStructField(type_info=t_dict, offset=0, name="arr")},
-                name=dummy_name
-            )
-
-            instance = self._create_instance(dummy_name, buf)
-            arr_view = instance.arr
+            arr_view = self._bind_array(t_dict, size, buf)
 
             if init is not None:
                 if isinstance(init, str):
@@ -741,7 +772,7 @@ class DFFI:
                 elif isinstance(init, list):
                     self._deep_init(arr_view, init)
 
-            return cast(BoundArrayView, arr_view)
+            return arr_view
 
         if t is None or getattr(t, "size", None) is None:
             raise ValueError(f"Cannot allocate memory for type '{ctype}' with unknown size.")
@@ -791,7 +822,7 @@ class DFFI:
         # Casting an integer to a pointer
         if isinstance(value, int):
             if is_target_pointer and t_dict is not None:
-                return Ptr(value, t_dict.get("subtype"), self)
+                return Ptr(value & self.pointer_mask, t_dict.get("subtype"), self)
 
             t_obj: Optional[Vtype] = t if not isinstance(t, dict) else self.get_type(t.get("name", ""))
             if not isinstance(t_obj, VTYPE_CLASSES):
@@ -844,17 +875,7 @@ class DFFI:
             else:
                 t_dummy = t_view
                 dummy_size = count * elem_size
-            dummy_name = f"__dummy_backend_{address}_{hash(str(t_dummy))}"
-            primary_isf_path = self._file_order[0]
-            self.vtypejsons[primary_isf_path]._isf.user_types[dummy_name] = VtypeUserType(
-                kind="struct",
-                size=dummy_size,
-                fields={"arr": VtypeStructField(type_info=t_dummy, offset=0, name="arr")},
-                name=dummy_name
-            )
-
-            instance = self._create_instance(dummy_name, proxy, instance_offset_in_buffer=address)
-            return cast(BoundArrayView, instance.arr)
+            return self._bind_array(t_dummy, dummy_size, proxy, offset=address)
 
         # If `t` is a dictionary (like when dereferencing a pointer), 
         # resolve it to a concrete type object before passing it to _create_instance!
@@ -917,21 +938,7 @@ class DFFI:
                 count = (len(python_buffer) - offset) // elem_size
                 t_dict["count"] = count
 
-            dummy_size = count * elem_size
-            
-            # Use hash(str(t)) to prevent cache collisions if the same buffer is cast to multiple types
-            dummy_name = f"__dummy_{id(python_buffer)}_{offset}_{hash(str(t_dict))}"
-            primary_isf_path = self._file_order[0]
-            
-            self.vtypejsons[primary_isf_path]._isf.user_types[dummy_name] = VtypeUserType(
-                kind="struct",
-                size=dummy_size,
-                fields={"arr": VtypeStructField(type_info=t_dict, offset=0, name="arr")},
-                name=dummy_name
-            )
-
-            instance = self._create_instance(dummy_name, python_buffer, instance_offset_in_buffer=offset, base_address=address)
-            return cast(BoundArrayView, instance.arr)
+            return self._bind_array(t_dict, count * elem_size, python_buffer, offset, address)
 
         if not isinstance(t, VTYPE_CLASSES):
             raise TypeError(f"Could not resolve to a strict Vtype definition: {ctype}")
@@ -1005,6 +1012,8 @@ class DFFI:
         
         Matches CFFI behavior:
         - For enums: returns the name of the enumerator as bytes.
+        - For arrays: stops at the end of the array if there is no null, unless maxlen is given.
+          A flexible array (of length 0) is read up to the null.
         - For others: reads a null-terminated C-string from the underlying buffer.
         """
         if isinstance(cdata, Ptr):
@@ -1023,6 +1032,8 @@ class DFFI:
         if isinstance(cdata, BoundArrayView):
             buf = cdata._parent_instance._instance_buffer
             offset = cdata._parent_instance._instance_offset + cdata._array_start_offset_in_parent
+            if maxlen <= 0:
+                maxlen = cdata._array_count * cdata._element_size
         else:
             buf = cdata._instance_buffer
             offset = cdata._instance_offset
@@ -1203,7 +1214,7 @@ class DFFI:
             # 5) Load into this DFFI instance
             vtype_obj = VtypeJson(isf_dict)
 
-            pseudo_path = f"<cdef_{id(source)}>"
+            pseudo_path = f"<cdef_{next(self._source_numbers)}>"
             self._add_vtypejson(pseudo_path, vtype_obj)
 
 
@@ -1424,7 +1435,7 @@ class DFFI:
 
         # Load into this DFFI instance
         vtype_obj = VtypeJson(isf_dict)
-        pseudo_path = f"<elf_{id(elf_path)}_{os.path.basename(elf_path)}>"
+        pseudo_path = f"<elf_{next(self._source_numbers)}_{os.path.basename(elf_path)}>"
         self._add_vtypejson(pseudo_path, vtype_obj)
 
     def load_elf_bytes(

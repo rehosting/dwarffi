@@ -159,9 +159,8 @@ def test_cpp_hidden_vtable_pointers():
 
 def test_big_endian_bitfield_packing():
     """
-    Tests that Big-Endian memory layouts seamlessly work with our bitfield math.
-    By parsing the bytes into a mathematical Python integer using `byteorder="big"`,
-    standard bitwise shifts magically work without manual endian swapping!
+    On a big-endian target DWARF numbers bits from the most significant one, so bit 4 of a
+    field at offset 0 is the top of the low nibble of the first byte.
     """
     base_types = {
         # Notice endian="big"
@@ -184,14 +183,10 @@ def test_big_endian_bitfield_packing():
     buf = bytearray([0xAB, 0xCD]) # Big endian memory for 0xABCD
     inst = ffi.from_buffer("struct network_header", buf)
     
-    # The math integer is 0xABCD.
-    # Shift right 4: 0x0ABC. Mask 4 bits: 0xC (12).
-    assert inst.flag == 0xC
+    # Bits 4 to 7 from the left of 0xABCD
+    assert inst.flag == 0xB
     
     # Write 0x9 (1001) to the bitfield
     inst.flag = 0x9
     
-    # 0xABCD with bits 4-7 replaced by 0x9 becomes 0xAB9D.
-    # Because it's big endian, memory should now be [0xAB, 0x9D].
-    assert buf[0] == 0xAB
-    assert buf[1] == 0x9D
+    assert buf == bytes([0xA9, 0xCD])
